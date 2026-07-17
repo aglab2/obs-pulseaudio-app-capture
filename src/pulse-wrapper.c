@@ -30,6 +30,88 @@ static pthread_mutex_t pulse_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pa_threaded_mainloop *pulse_mainloop = NULL;
 static pa_context *pulse_context = NULL;
 
+struct pulse_task {
+	pulse_task_cb_t cb;
+	void *userdata;
+	bool important;
+	struct pulse_task *next;
+};
+
+static pthread_t pulse_task_thread;
+static pthread_mutex_t pulse_task_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pulse_task_cond = PTHREAD_COND_INITIALIZER;
+static struct pulse_task *pulse_task_head = NULL;
+static struct pulse_task *pulse_task_tail = NULL;
+static bool pulse_task_stop = false;
+static bool pulse_task_thread_started = false;
+
+static void *pulse_task_worker(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+
+	for (;;) {
+		pthread_mutex_lock(&pulse_task_mutex);
+		while (!pulse_task_stop && pulse_task_head == NULL)
+			pthread_cond_wait(&pulse_task_cond, &pulse_task_mutex);
+
+		bool stopping = pulse_task_stop;
+		if (stopping && pulse_task_head == NULL) {
+			pthread_mutex_unlock(&pulse_task_mutex);
+			break;
+		}
+
+		// Eat task from the queue
+		struct pulse_task *task = pulse_task_head;
+		{
+			pulse_task_head = task->next;
+			if (pulse_task_head == NULL)
+				pulse_task_tail = NULL;
+		}
+
+		pthread_mutex_unlock(&pulse_task_mutex);
+
+		// Barrier tasks must always be completed to avoid deadlocks, even if the thread is stopping
+		if (task->important || !stopping) {
+			task->cb(task->userdata);
+		}
+
+		bfree(task);
+	}
+
+	return NULL;
+}
+
+static void pulse_start_task_thread()
+{
+	pulse_task_stop = false;
+	pulse_task_head = NULL;
+	pulse_task_tail = NULL;
+
+	pthread_create(&pulse_task_thread, NULL, pulse_task_worker, NULL);
+	pulse_task_thread_started = true;
+}
+
+static void pulse_stop_task_thread()
+{
+	if (!pulse_task_thread_started)
+		return;
+
+	pthread_mutex_lock(&pulse_task_mutex);
+	pulse_task_stop = true;
+	pthread_cond_signal(&pulse_task_cond);
+	pthread_mutex_unlock(&pulse_task_mutex);
+
+	pthread_join(pulse_task_thread, NULL);
+	pulse_task_thread_started = false;
+
+	while (pulse_task_head != NULL) {
+		struct pulse_task *task = pulse_task_head;
+		pulse_task_head = task->next;
+		bfree(task);
+	}
+	pulse_task_tail = NULL;
+}
+
 /**
  * context status change callback
  *
@@ -106,6 +188,7 @@ int_fast32_t pulse_init()
 		pa_threaded_mainloop_start(pulse_mainloop);
 
 		pulse_init_context();
+		pulse_start_task_thread();
 	}
 
 	pulse_refs++;
@@ -120,6 +203,8 @@ void pulse_unref()
 	pthread_mutex_lock(&pulse_mutex);
 
 	if (--pulse_refs == 0) {
+		pulse_stop_task_thread();
+
 		pulse_lock();
 		if (pulse_context != NULL) {
 			pa_context_disconnect(pulse_context);
@@ -474,4 +559,61 @@ int_fast32_t pulse_subscribe_events(pa_context_subscribe_cb_t cb,
 	}
 
 	return 0;
+}
+
+static void pulse_submit_task_impl(pulse_task_cb_t cb, void *userdata, bool important)
+{
+	struct pulse_task *task = bzalloc(sizeof(struct pulse_task));
+	task->cb = cb;
+	task->userdata = userdata;
+	task->important = important;
+	task->next = NULL;
+
+	pthread_mutex_lock(&pulse_task_mutex);
+	if (pulse_task_tail != NULL)
+		pulse_task_tail->next = task;
+	else
+		pulse_task_head = task;
+	pulse_task_tail = task;
+
+	pthread_cond_signal(&pulse_task_cond);
+	pthread_mutex_unlock(&pulse_task_mutex);
+}
+
+void pulse_submit_task(pulse_task_cb_t cb, void *userdata)
+{
+	pulse_submit_task_impl(cb, userdata, false);
+}
+
+struct barrier_block {
+	bool done;
+	pthread_mutex_t barrier_mutex;
+	pthread_cond_t barrier_cond;
+};
+
+static void barrier_cb(struct barrier_block *block)
+{
+	pthread_mutex_lock(&block->barrier_mutex);
+	block->done = true;
+	pthread_cond_signal(&block->barrier_cond);
+	pthread_mutex_unlock(&block->barrier_mutex);
+}
+
+void pulse_submit_barrier()
+{
+	struct barrier_block block;
+
+	block.done = false;
+	pthread_mutex_init(&block.barrier_mutex, NULL);
+	pthread_cond_init(&block.barrier_cond, NULL);
+
+	pulse_submit_task_impl((pulse_task_cb_t)barrier_cb, &block, true);
+
+	pthread_mutex_lock(&block.barrier_mutex);
+	while (!block.done)
+		pthread_cond_wait(&block.barrier_cond, &block.barrier_mutex);
+	pthread_mutex_unlock(&block.barrier_mutex);
+
+	pthread_cond_destroy(&block.barrier_cond);
+	pthread_mutex_destroy(&block.barrier_mutex);
 }

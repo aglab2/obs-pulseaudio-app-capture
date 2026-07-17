@@ -19,6 +19,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <util/bmem.h>
 #include <util/util_uint64.h>
 #include <obs-module.h>
+#include <atomic>
 #include "plugin-macros.generated.h"
 #include "pulse-wrapper.h"
 
@@ -31,6 +32,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 struct pulse_data {
 	obs_source_t *source;
 	pa_stream *stream;
+
+	/* refresh info */
+	pthread_mutex_t refresh_mutex;
+	std::atomic_bool stop_requested;
+	std::atomic_bool refresh_pending;
 
 	/* client info */
 	uint32_t client_idx;
@@ -57,6 +63,42 @@ struct pulse_data {
 };
 
 static void pulse_stop_recording(struct pulse_data *data);
+static void refresh_recording(struct pulse_data *data);
+
+static void refresh_recording_task(void *userdata)
+{
+	struct pulse_data *data = (struct pulse_data *)userdata;
+
+	data->refresh_pending.store(false);
+	if (!data->stop_requested.load())
+		refresh_recording(data);
+	else
+		blog(LOG_INFO, "refresh recording task called but stop requested");
+}
+
+static void schedule_refresh_recording(struct pulse_data *data)
+{
+	pthread_mutex_lock(&data->refresh_mutex);
+	if (!data->stop_requested.load())
+	{
+		bool expected = false;
+		if (data->refresh_pending.compare_exchange_strong(expected, true))
+			pulse_submit_task(refresh_recording_task, data);
+		else
+			blog(LOG_INFO, "refresh recording task already scheduled");
+	}
+	pthread_mutex_unlock(&data->refresh_mutex);
+}
+
+static void schedule_stop_recording(struct pulse_data *data)
+{
+	pthread_mutex_lock(&data->refresh_mutex);
+	if (!data->stop_requested.load())
+	{
+		pulse_submit_task((pulse_task_cb_t)pulse_stop_recording, data);
+	}
+	pthread_mutex_unlock(&data->refresh_mutex);
+}
 
 /**
  * get obs from pulse audio format
@@ -501,6 +543,11 @@ static void pulse_app_input_destroy(void *vptr)
 	if (!data)
 		return;
 
+	pthread_mutex_lock(&data->refresh_mutex);
+	data->stop_requested.store(true);
+	pthread_mutex_unlock(&data->refresh_mutex);
+	pulse_submit_barrier();
+
 	if (data->stream)
 		pulse_stop_recording(data);
 
@@ -511,6 +558,8 @@ static void pulse_app_input_destroy(void *vptr)
 
 	if (data->sink_monitor_source_name)
 		bfree(data->sink_monitor_source_name);
+
+	pthread_mutex_destroy(&data->refresh_mutex);
 
 	bfree(data);
 }
@@ -585,7 +634,7 @@ static void pulse_app_input_update(void *vptr, obs_data_t *settings)
 	if (!restart)
 		return;
 
-	refresh_recording(data);
+	schedule_refresh_recording(data);
 }
 
 void update_sink_input_info_cb(pa_context *c, const pa_sink_input_info *i,
@@ -603,7 +652,7 @@ void update_sink_input_info_cb(pa_context *c, const pa_sink_input_info *i,
 	} else if (data->client_idx != PA_INVALID_INDEX &&
 		   data->client_idx == i->client) {
 		// Perform a refresh
-		refresh_recording(data);
+		schedule_refresh_recording(data);
 	}
 
 	pulse_signal(0);
@@ -615,7 +664,8 @@ static void sink_event_cb(pa_context *c, pa_subscription_event_type_t t,
 	PULSE_DATA(userdata);
 
 	if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) ==
-	    PA_SUBSCRIPTION_EVENT_NEW) {
+	    PA_SUBSCRIPTION_EVENT_NEW || (t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) ==
+	    PA_SUBSCRIPTION_EVENT_CHANGE) {
 
 		if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) ==
 		    PA_SUBSCRIPTION_EVENT_SINK_INPUT) {
@@ -640,7 +690,7 @@ static void sink_event_cb(pa_context *c, pa_subscription_event_type_t t,
 			blog(LOG_INFO, "new sink added");
 
 			// Perform a refresh
-			refresh_recording(data);
+			schedule_refresh_recording(data);
 		}
 
 	} else if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) ==
@@ -667,12 +717,12 @@ static void sink_event_cb(pa_context *c, pa_subscription_event_type_t t,
 				if (data->stream) {
 					blog(LOG_INFO,
 					     "sink input has been removed; stopping recording");
-					pulse_stop_recording(data);
+					schedule_stop_recording(data);
 				}
 			}
 
 			// Perform a refresh
-			refresh_recording(data);
+			schedule_refresh_recording(data);
 		}
 	}
 	pulse_signal(0);
@@ -687,6 +737,9 @@ static void *pulse_create(obs_data_t *settings, obs_source_t *source)
 		(struct pulse_data *)bzalloc(sizeof(struct pulse_data));
 
 	data->source = source;
+	pthread_mutex_init(&data->refresh_mutex, NULL);
+	data->refresh_pending.store(false);
+	data->stop_requested.store(false);
 	data->client_idx = PA_INVALID_INDEX;
 	data->sink_input_idx = PA_INVALID_INDEX;
 	data->sink_idx = PA_INVALID_INDEX;

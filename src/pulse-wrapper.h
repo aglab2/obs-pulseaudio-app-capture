@@ -167,6 +167,20 @@ int_fast32_t pulse_unload_module(uint32_t idx, pa_context_success_cb_t cb,
 int_fast32_t pulse_subscribe_events(pa_context_subscribe_cb_t cb,
 				    void *userdata);
 
+typedef void (*pulse_task_cb_t)(void *userdata);
+
+/**
+ * Submit a callback to the process-wide pulse worker queue.
+ *
+ * Callbacks execute in FIFO order on a single worker thread.
+ */
+void pulse_submit_task(pulse_task_cb_t cb, void *userdata);
+
+/**
+ * Submit a barrier and block until all previously queued callbacks complete.
+ */
+void pulse_submit_barrier();
+
 #ifdef __cplusplus
 }
 #endif
